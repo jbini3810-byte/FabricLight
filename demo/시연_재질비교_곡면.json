@@ -1,0 +1,24 @@
+{
+  "app": "FabricLight",
+  "version": 1,
+  "savedAt": "2026-12-09T05:30:00.000Z",
+  "state": {
+    "shape": "curved",
+    "camera": { "azimuth": 20, "elevation": 40, "distance": 4 },
+    "compareMode": "material",
+    "activeView": "B",
+    "views": {
+      "A": {
+        "light": { "position": [-0.3, 1.2, -0.6], "color": [1, 1, 1], "intensity": 1 },
+        "material": { "ka": 0.25, "kd": 0.85, "ks": 0.05, "shininess": 8 }
+      },
+      "B": {
+        "light": { "position": [-0.3, 1.2, -0.6], "color": [1, 1, 1], "intensity": 1 },
+        "material": { "ka": 0.15, "kd": 0.55, "ks": 0.8, "shininess": 128 }
+      }
+    },
+    "texture": { "kind": "stripe", "repeat": 3, "rotation": 0, "imageDataURL": null, "imageName": null },
+    "terms": { "ambient": true, "diffuse": true, "specular": true },
+    "showVectors": true
+  }
+}

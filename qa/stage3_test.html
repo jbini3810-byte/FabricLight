@@ -1,0 +1,423 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>FabricLight 3단계 자동 검증</title>
+<style>
+  body { font: 14px/1.5 -apple-system, "Apple SD Gothic Neo", sans-serif; margin: 16px; background: #fafaf7; color: #222; }
+  table { border-collapse: collapse; width: 100%; max-width: 1100px; }
+  td, th { border: 1px solid #ddd; padding: 4px 8px; text-align: left; vertical-align: top; }
+  .PASS { color: #1b7f3b; font-weight: 600; }
+  .FAIL { color: #b3261e; font-weight: 600; }
+  .INFO { color: #555; }
+  iframe { width: 1600px; height: 900px; border: 1px solid #ccc; }
+  #summary { font-size: 16px; font-weight: 600; margin: 8px 0; }
+</style>
+</head>
+<body>
+<h1>FabricLight 3단계 자동 검증 (F3·F5 + 패널 연결)</h1>
+<p>실행: <code>cd output/FabricLight_구현 &amp;&amp; python3 -m http.server 8765</code> → <code>http://localhost:8765/qa/stage3_test.html</code>.
+실제 index.html을 아래 iframe에 열고, 실제 GPU 렌더 결과를 <code>readPixels</code>로 읽는다.
+텍스처 무늬·이미지 색을 재는 검사는 텍스처 색 출력(debugTerm = 4)으로, A/B 동일·복원 비교는 최종색(debugTerm = 0)으로 한다.
+조명 값 자체(V2·V3)는 <code>stage2_test.html</code>에서 잰다.</p>
+<div id="summary">실행 중…</div>
+<table id="results"><thead><tr><th>결과</th><th>항목</th><th>근거</th></tr></thead><tbody></tbody></table>
+<h2>대상 페이지</h2>
+<iframe id="app"></iframe>
+
+<script src="test_common.js"></script>
+<script>
+"use strict";
+window.stage3Results = results;
+window.stage3Done = false;
+
+// 네 귀퉁이 색이 다른 64×64 PNG (이미지 방향 검사용)
+var QUADRANT_COLORS = {
+    topLeft: [220, 40, 40], topRight: [40, 180, 60], bottomLeft: [40, 80, 220], bottomRight: [230, 200, 30]
+};
+function makeQuadrantImageFile() {
+    return new Promise(function (resolve) {
+        var c = document.createElement("canvas");
+        c.width = 64; c.height = 64;
+        var ctx = c.getContext("2d");
+        function fill(color, x, y) { ctx.fillStyle = "rgb(" + color.join(",") + ")"; ctx.fillRect(x, y, 32, 32); }
+        fill(QUADRANT_COLORS.topLeft, 0, 0);
+        fill(QUADRANT_COLORS.topRight, 32, 0);
+        fill(QUADRANT_COLORS.bottomLeft, 0, 32);
+        fill(QUADRANT_COLORS.bottomRight, 32, 32);
+        c.toBlob(function (blob) { resolve(new W.File([blob], "quadrants.png", { type: "image/png" })); }, "image/png");
+    });
+}
+
+// 위에서 내려다보는 검증용 장면: 평면, 선 끔, 광원은 원단 아래(깊이 검사로 가려짐)
+function topDownScene(kind, repeat, rotation) {
+    W.FL.setState({
+        shape: "plane",
+        camera: { azimuth: 0, elevation: 89, distance: 4 },
+        showVectors: false,
+        debugTerm: 4,   // 텍스처 색만: 조명과 무관하게 무늬 위치·색을 잰다
+        texture: { kind: kind, repeat: repeat, rotation: rotation },
+        views: { A: { light: { position: [0, -2, 0] } }, B: { light: { position: [0, -2, 0] } } }
+    });
+}
+
+// =================================================================
+async function run() {
+    await refreshAppFiles();
+    await loadApp();
+    var gl = W.gl;
+    check("초기화: WebGL·셰이더 2개 준비, FL 훅 존재", !!gl && W.fabricProgram && W.lineProgram && !!W.FL);
+    check("초기화: 최종색 표시 debugTerm = 0 (임시 표시 꺼짐)", W.state.debugTerm === 0 && W.STAGE1_SHOW_TEXTURE_ONLY === false);
+    check("초기화: 페이지 오류 0개", pageErrors.length === 0, pageErrors.join(" | "));
+
+    // ---------------- F1·F2·F5 패널: 잠금 ----------------
+    choose("mode-light"); choose("edit-a");
+    slide("mat-ks", 0.7);
+    check("조명 비교: A의 ks를 바꾸면 B도 같이 바뀜 (재질 잠금)",
+        W.state.views.A.material.ks === 0.7 && W.state.views.B.material.ks === 0.7);
+    var bLightBefore = JSON.stringify(W.state.views.B.light);
+    slide("light-x", 1.5);
+    check("조명 비교: A의 광원 X만 바뀌고 B 광원은 그대로",
+        W.state.views.A.light.position[0] === 1.5 && JSON.stringify(W.state.views.B.light) === bLightBefore);
+    choose("edit-b");
+    check("편집 대상 B로 바꾸면 슬라이더가 B 값을 보여 줌",
+        Number(el("light-x").value) === W.state.views.B.light.position[0] && el("view-label-b").classList.contains("active"));
+    slide("light-x", -1.0);
+    check("조명 비교: B의 광원 X만 바뀜", W.state.views.B.light.position[0] === -1 && W.state.views.A.light.position[0] === 1.5);
+    check("조명 비교 표시: 재질 카드 '잠김', 광원 카드 '편집: B'",
+        el("material-scope").classList.contains("locked") && el("light-scope").textContent === "편집: B");
+
+    choose("mode-material");
+    check("재질 비교로 전환: B 광원이 A 광원과 같아짐", same(W.state.views.A.light, W.state.views.B.light));
+    slide("mat-ks", 0.1);
+    check("재질 비교: B의 ks만 바뀜", W.state.views.B.material.ks === 0.1 && W.state.views.A.material.ks === 0.7);
+    slide("light-intensity", 1.4);
+    check("재질 비교: B에서 광원 세기를 바꾸면 A도 같이 바뀜 (광원 잠금)",
+        W.state.views.A.light.intensity === 1.4 && W.state.views.B.light.intensity === 1.4);
+    check("재질 비교 표시: 광원 카드 '잠김'", el("light-scope").classList.contains("locked"));
+
+    // ---------------- F2 예시값·초기화 ----------------
+    click("preset-glossy");
+    check("유광형 예시 버튼 → B 재질 = 예시값", same(W.state.views.B.material, W.MATERIAL_PRESETS.glossy));
+    click("reset-material");
+    check("표면 특성 초기화 → 기본값(중간 광택형)", same(W.state.views.B.material, W.createDefaultMaterial()));
+
+    // ---------------- F1 색 슬라이더 ----------------
+    slide("light-g", 0.25);
+    check("광원 색 G 슬라이더 → 두 화면 광원 색 G = 0.25 (재질 비교라 광원 잠김)",
+        W.state.views.A.light.color[1] === 0.25 && W.state.views.B.light.color[1] === 0.25);
+
+    // ---------------- F4 ----------------
+    choose("shape-curved");
+    check("형상 곡면 선택", W.state.shape === "curved");
+    choose("shape-plane");
+    var canvas = W.canvas;
+    var camera0 = JSON.parse(JSON.stringify(W.state.camera));
+    canvas.dispatchEvent(new W.MouseEvent("mousedown", { clientX: 100, clientY: 100, bubbles: true }));
+    W.dispatchEvent(new W.MouseEvent("mousemove", { clientX: 110, clientY: 105 }));
+    W.dispatchEvent(new W.MouseEvent("mouseup", {}));
+    check("드래그 10px·5px → 방위각 −4°, 고도각 +2°",
+        near(W.state.camera.azimuth, camera0.azimuth - 4, 1e-9) && near(W.state.camera.elevation, camera0.elevation + 2, 1e-9),
+        "방위각 " + W.state.camera.azimuth + ", 고도각 " + W.state.camera.elevation);
+    canvas.dispatchEvent(new W.WheelEvent("wheel", { deltaY: 100, bubbles: true, cancelable: true }));
+    check("휠 deltaY 100 → 거리 × e^0.1", near(W.state.camera.distance, camera0.distance * Math.exp(0.1), 1e-9),
+        "거리 " + W.state.camera.distance.toFixed(4));
+    click("reset-view");
+    check("기본 시점으로 → 카메라 기본값", same(W.state.camera, W.createDefaultCamera()));
+
+    // ---------------- F6 ----------------
+    tick("term-diffuse", false);
+    tick("show-vectors", false);
+    check("F6 확산 항 끄기·선 끄기 → state 반영", W.state.terms.diffuse === false && W.state.showVectors === false);
+    tick("term-diffuse", true);
+    var withoutLines = readViewport("A");
+    tick("show-vectors", true);
+    var withLines = readViewport("A");
+    var changedPixels = 0;
+    for (var i = 0; i < withLines.pixels.length; i += 4) {
+        if (withLines.pixels[i] !== withoutLines.pixels[i] || withLines.pixels[i + 1] !== withoutLines.pixels[i + 1]) { changedPixels++; }
+    }
+    check("N·L 선을 켜면 A 화면 픽셀이 바뀜 (선이 실제로 그려짐)", changedPixels > 20, changedPixels + "개 픽셀 변화");
+    info("F6 항 on/off의 화면 효과", "stage2_test.html의 결합식 검사에서 확인.");
+
+    // ---------------- F3·V4 ----------------
+    var geometry = watchGeometry();
+    var colors = {};
+    ["check", "stripe", "grid", "white"].forEach(function (kind) {
+        select("texture-kind", kind);
+        colors[kind] = W.currentFabricTexture() === W.fabricTextures[kind];
+    });
+    check("무늬 선택 4종 → 해당 GL 텍스처를 씀", colors.check && colors.stripe && colors.grid && colors.white);
+    slide("texture-repeat", 3); slide("texture-rotation", 45);
+    check("반복·회전 슬라이더 → state 반영", W.state.texture.repeat === 3 && W.state.texture.rotation === 45);
+
+    // 격자 무늬 반복 1·2·4: 세로선(남색) 위치가 u = 0.5 + k/n 에 오는지 측정
+    var NAVY = [40, 60, 122], RED = [172, 50, 50];
+    [1, 2, 4].forEach(function (repeat) {
+        topDownScene("grid", repeat, 0);
+        var image = readViewport("A");
+        var b = fabricBounds(image);
+        var row = Math.round(b.bottom + (b.top - b.bottom) * 0.56);   // v = 0.56 (가로선 위를 피함)
+        var centers = runCenters(image, row, b.left, b.right, NAVY, 45);
+        var measured = centers.map(function (x) { return (x - b.left) / (b.right - b.left); })
+                              .filter(function (u) { return u > 0.03 && u < 0.97; });
+        var expected = [];
+        for (var k = -repeat; k <= repeat; k++) {
+            var u = 0.5 + k / repeat;
+            if (u > 0.03 && u < 0.97) { expected.push(u); }
+        }
+        var ok = measured.length === expected.length &&
+                 measured.every(function (u, index) { return Math.abs(u - expected[index]) < 0.02; });
+        check("격자 반복 " + repeat + ": 세로선 위치 u = 0.5 + k/" + repeat, ok,
+            "측정 [" + measured.map(function (u) { return u.toFixed(3); }).join(", ") + "] / 기대 [" +
+            expected.map(function (u) { return u.toFixed(3); }).join(", ") + "]");
+    });
+    // 반복 배율 자체: 스트라이프(타일 한 장에 어두운 줄 4개)의 주기가 u 기준 1/(4n)인지 측정.
+    // 격자 검사만으로는 반복 1과 2의 안쪽 선 위치(u = 0.5)가 같아 구분이 안 되므로 따로 잰다.
+    var DARK_STRIPE = [150, 46, 56];
+    var periods = {};
+    [1, 2, 4].forEach(function (repeat) {
+        topDownScene("stripe", repeat, 0);
+        var image = readViewport("A");
+        var b = fabricBounds(image);
+        var row = Math.round((b.bottom + b.top) / 2);
+        var centers = runCenters(image, row, b.left, b.right, DARK_STRIPE, 45)
+            .map(function (x) { return (x - b.left) / (b.right - b.left); })
+            .filter(function (u) { return u > 0.02 && u < 0.98; });
+        var gaps = [];
+        for (var i = 1; i < centers.length; i++) { gaps.push(centers[i] - centers[i - 1]); }
+        var period = gaps.reduce(function (sum, g) { return sum + g; }, 0) / gaps.length;
+        periods[repeat] = period;
+        var expectedPeriod = 1 / (4 * repeat);
+        check("스트라이프 반복 " + repeat + ": 줄 주기 = 1/(4×" + repeat + ")",
+            gaps.length >= 2 && Math.abs(period - expectedPeriod) / expectedPeriod < 0.03,
+            "측정 주기 " + period.toFixed(4) + " / 기대 " + expectedPeriod.toFixed(4) + " (어두운 줄 " + centers.length + "개)");
+    });
+    check("반복 배율 1·2·4 → 주기 비 1 : 1/2 : 1/4",
+        Math.abs(periods[1] / periods[2] - 2) < 0.06 && Math.abs(periods[1] / periods[4] - 4) < 0.12,
+        "주기 비 " + (periods[1] / periods[2]).toFixed(3) + ", " + (periods[1] / periods[4]).toFixed(3));
+
+    // 90° 회전: 같은 가로줄에서 남색 세로선은 사라지고 붉은 선이 같은 위치에 나타나야 한다.
+    topDownScene("grid", 4, 90);
+    var rotated = readViewport("A");
+    var rb = fabricBounds(rotated);
+    var rotatedRow = Math.round(rb.bottom + (rb.top - rb.bottom) * 0.56);
+    var redU = runCenters(rotated, rotatedRow, rb.left, rb.right, RED, 45)
+        .map(function (x) { return (x - rb.left) / (rb.right - rb.left); }).filter(function (u) { return u > 0.03 && u < 0.97; });
+    var navyCount = runCenters(rotated, rotatedRow, rb.left, rb.right, NAVY, 45).length;
+    check("격자 90° 회전: 가로줄 위 선이 붉은색(원래 가로선)으로 바뀌고 위치 유지",
+        navyCount === 0 && redU.length === 3 && [0.25, 0.5, 0.75].every(function (u, i) { return Math.abs(redU[i] - u) < 0.02; }),
+        "붉은 선 [" + redU.map(function (u) { return u.toFixed(3); }).join(", ") + "], 남색 " + navyCount + "개");
+
+    // 사용자 이미지: PNG(UI 파일 선택 경로), JPEG(같은 함수 직접 호출)
+    var png = await makeImageFile("image/png", 64, 32, "rgb(220, 30, 30)", "red-2x1.png");
+    putFileInInput("texture-file", png);
+    var pngLoaded = await waitFor(function () {
+        return W.state.texture.kind === "image" && W.fabricTextures.image !== null &&
+               W.loadedImageDataURL === W.state.texture.imageDataURL;
+    });
+    topDownScene("image", 1, 0);
+    var pngImage = readViewport("A");
+    var pngCenter = pixelAt(pngImage, Math.floor(pngImage.width / 2), Math.floor(pngImage.height / 2));
+    check("PNG 선택(파일 입력) → 이미지 텍스처 적용·옵션 활성화·이름 표시",
+        pngLoaded && !el("texture-kind-image").disabled && el("texture-image-name").textContent.indexOf("red-2x1.png") >= 0 &&
+        colorDistance(pngCenter, [220, 30, 30]) < 12, "중앙 픽셀 " + pngCenter.join(","));
+    check("PNG 2:1 → 종횡비 보정 (1, 2)", near(W.userImageAspect, 2) && same(W.textureAspectScale(), [1, 2]));
+
+    var jpeg = await makeImageFile("image/jpeg", 32, 64, "rgb(30, 160, 60)", "green-1x2.jpg");
+    var jpegOK = await W.loadUserImageFile(jpeg);
+    topDownScene("image", 1, 0);
+    var jpegImage = readViewport("A");
+    var jpegCenter = pixelAt(jpegImage, Math.floor(jpegImage.width / 2), Math.floor(jpegImage.height / 2));
+    check("JPEG 적용 → 초록 텍스처, 종횡비 보정 (2, 1)",
+        jpegOK && colorDistance(jpegCenter, [30, 160, 60]) < 16 && same(W.textureAspectScale(), [2, 1]),
+        "중앙 픽셀 " + jpegCenter.join(","));
+
+    // 이미지 연속 선택: 큰 이미지를 고른 직후 작은 이미지를 고르면 작은(나중) 이미지가 남아야 한다.
+    var big = await makeImageFile("image/png", 2048, 2048, "rgb(200, 40, 200)", "big-magenta.png");
+    var small = await makeImageFile("image/png", 16, 16, "rgb(240, 200, 20)", "small-yellow.png");
+    var first = W.loadUserImageFile(big);
+    var second = W.loadUserImageFile(small);
+    var raceResults = await Promise.all([first, second]);
+    await sleep(200);
+    topDownScene("image", 1, 0);
+    var raceImage = readViewport("A");
+    var raceCenter = pixelAt(raceImage, Math.floor(raceImage.width / 2), Math.floor(raceImage.height / 2));
+    check("이미지 연속 선택: 나중에 고른 이미지가 남음",
+        W.state.texture.imageName === "small-yellow.png" && W.loadedImageDataURL === W.state.texture.imageDataURL &&
+        colorDistance(raceCenter, [240, 200, 20]) < 12, "이름 " + W.state.texture.imageName + ", 중앙 " + raceCenter.join(","));
+    check("이미지 연속 선택: 밀려난 첫 요청은 '밀려남', 두 번째는 성공으로 보고 (검토 D3)",
+        raceResults[0] === W.IMAGE_REQUEST_SUPERSEDED && raceResults[1] === true,
+        "결과 [" + raceResults.join(", ") + "]");
+
+    // 새 이미지를 디코딩하는 동안: 이전 이미지 대신 흰색·배율 (1, 1) (검토 D1).
+    // 올라가 있는 이미지(노랑)와 다른 data URL을 state에 넣고, 디코딩을 시작하기 전 상태를 그린다.
+    var pending = await makeImageFile("image/png", 40, 20, "rgb(20, 120, 220)", "pending-blue.png");
+    var pendingURL = await new Promise(function (resolve) {
+        var reader = new FileReader();
+        reader.onload = function () { resolve(reader.result); };
+        reader.readAsDataURL(pending);
+    });
+    W.state.texture.imageDataURL = pendingURL;
+    topDownScene("image", 1, 0);
+    var waitingImage = readViewport("A");
+    var waitingCenter = pixelAt(waitingImage, Math.floor(waitingImage.width / 2), Math.floor(waitingImage.height / 2));
+    check("새 이미지 준비 전: 이전 이미지(노랑) 대신 흰색, 종횡비 보정 (1, 1)",
+        W.currentFabricTexture() === W.fabricTextures.white && same(W.textureAspectScale(), [1, 1]) &&
+        colorDistance(waitingCenter, [255, 255, 255]) < 4, "중앙 " + waitingCenter.join(","));
+    var pendingResult = await W.syncUserImageWithState();
+    topDownScene("image", 1, 0);
+    var readyImage = readViewport("A");
+    var readyCenter = pixelAt(readyImage, Math.floor(readyImage.width / 2), Math.floor(readyImage.height / 2));
+    check("디코딩이 끝나면 새 이미지(파랑)·종횡비 보정 (1, 2)",
+        pendingResult === true && colorDistance(readyCenter, [20, 120, 220]) < 12 && same(W.textureAspectScale(), [1, 2]),
+        "중앙 " + readyCenter.join(","));
+
+    // 이미지 방향: 네 귀퉁이 색이 다른 이미지. 기본 방위각 0°에서 위에서 보면 화면 왼쪽 위 = 이미지 왼쪽 위여야 한다.
+    var quadrantFile = await makeQuadrantImageFile();
+    await W.loadUserImageFile(quadrantFile);
+    topDownScene("image", 1, 0);
+    var quadrantImage = readViewport("A");
+    var qb = fabricBounds(quadrantImage);
+    function quadrantColor(fx, fy) {
+        return pixelAt(quadrantImage, Math.round(qb.left + (qb.right - qb.left) * fx), Math.round(qb.bottom + (qb.top - qb.bottom) * fy));
+    }
+    var corners = {
+        topLeft: quadrantColor(0.25, 0.75), topRight: quadrantColor(0.75, 0.75),
+        bottomLeft: quadrantColor(0.25, 0.25), bottomRight: quadrantColor(0.75, 0.25)
+    };
+    check("이미지 방향: 위에서 볼 때 상하·좌우가 뒤집히지 않음",
+        colorDistance(corners.topLeft, QUADRANT_COLORS.topLeft) < 12 && colorDistance(corners.topRight, QUADRANT_COLORS.topRight) < 12 &&
+        colorDistance(corners.bottomLeft, QUADRANT_COLORS.bottomLeft) < 12 && colorDistance(corners.bottomRight, QUADRANT_COLORS.bottomRight) < 12,
+        "왼쪽 위 " + corners.topLeft.join(",") + " / 오른쪽 위 " + corners.topRight.join(",") +
+        " / 왼쪽 아래 " + corners.bottomLeft.join(",") + " / 오른쪽 아래 " + corners.bottomRight.join(","));
+
+    check("텍스처 조작 중 원단 메시·정점 버퍼를 다시 만들거나 쓰지 않음 (형상 불변)",
+        geometry.meshCreated === 0 && geometry.fabricBufferWrites === 0,
+        "메시 생성 " + geometry.meshCreated + "회, 원단 버퍼 쓰기 " + geometry.fabricBufferWrites + "회");
+
+    // ---------------- F1 광원 위치 표시 · 화면 경계(scissor) ----------------
+    function projectLight(view, point) {
+        var r = W.viewportRectangle(view);
+        var projection = W.perspective(W.CAMERA_FIELD_OF_VIEW, r.width / r.height, W.CAMERA_NEAR, W.CAMERA_FAR);
+        var clip = W.mult(W.mult(projection, W.createViewMatrix(W.state.camera)), W.vec4(point[0], point[1], point[2], 1));
+        return [(clip[0] / clip[3] + 1) / 2 * r.width, (clip[1] / clip[3] + 1) / 2 * r.height];
+    }
+    W.FL.setState({ camera: W.createDefaultCamera(), showVectors: false, debugTerm: 0, shape: "plane",
+                    views: { A: { light: { position: [0.8, 1.2, 0.6] } } } });
+    choose("mode-light");
+    var markerPosition = projectLight("A", [0.8, 1.2, 0.6]);
+    var markerImage = readViewport("A");
+    var markerPixel = pixelAt(markerImage, Math.floor(markerPosition[0]), Math.floor(markerPosition[1]));
+    check("광원 위치 표시: 계산한 화면 위치에 흰 점이 그려짐",
+        markerPixel[0] > 240 && markerPixel[1] > 240 && markerPixel[2] > 240,
+        "위치 (" + markerPosition.map(function (v) { return v.toFixed(1); }).join(", ") + "), 픽셀 " + markerPixel.join(","));
+
+    // A의 광원 점을 A 화면 오른쪽 끝(x ≈ 639.5)에 두면 B 화면 왼쪽 가장자리에 흰 픽셀이 없어야 한다.
+    var edgeX = null;
+    for (var lightX = 0; lightX <= 3 && edgeX === null; lightX += 0.005) {
+        if (Math.abs(projectLight("A", [lightX, 1.2, 0.6])[0] - 639.5) < 0.6) { edgeX = lightX; }
+    }
+    W.FL.setState({ views: { A: { light: { position: [edgeX, 1.2, 0.6] } } } });
+    var edgeRow = Math.round(projectLight("A", [edgeX, 1.2, 0.6])[1]);
+    var bImage = readViewport("B"), aImage = readViewport("A");
+    var whiteInB = 0, whiteInA = 0;
+    for (var dy = -6; dy <= 6; dy++) {
+        for (var dx = 0; dx < 8; dx++) {
+            var pb = pixelAt(bImage, dx, edgeRow + dy), pa = pixelAt(aImage, aImage.width - 1 - dx, edgeRow + dy);
+            if (pb[0] > 240 && pb[1] > 240 && pb[2] > 240) { whiteInB++; }
+            if (pa[0] > 240 && pa[1] > 240 && pa[2] > 240) { whiteInA++; }
+        }
+    }
+    check("화면 경계: A의 광원 점이 B 화면으로 번지지 않음 (scissor)", edgeX !== null && whiteInA > 0 && whiteInB === 0,
+        "광원 X " + (edgeX === null ? "없음" : edgeX.toFixed(3)) + ", A 쪽 흰 픽셀 " + whiteInA + ", B 쪽 " + whiteInB);
+
+    // ---------------- V5: 같은 설정이면 같은 화면 ----------------
+    W.FL.setState({ camera: W.createDefaultCamera(), showVectors: true, debugTerm: 0,
+                    texture: { kind: "check", repeat: 2, rotation: 0 },
+                    views: { A: { light: { position: [0.8, 1.2, 0.6] } } } });
+    choose("mode-light");
+    click("copy-a-to-b");
+    var sameA = readViewport("A"), sameB = readViewport("B");
+    check("A 설정을 B에 복사 → 최종색 두 화면 픽셀 차이 ≤ 1/255", maxDifference(sameA, sameB) <= 1,
+        "최대 차이 " + maxDifference(sameA, sameB) + "/255 (최종색, 선·광원 표시 포함)");
+    choose("edit-b"); slide("light-x", -0.8);
+    var lightOnlyA = readViewport("A"), lightOnlyB = readViewport("B");
+    check("조명 비교: B 광원만 옮기면 재질은 같고 화면은 달라짐",
+        same(W.state.views.A.material, W.state.views.B.material) && maxDifference(lightOnlyA, lightOnlyB) > 10,
+        "최대 차이 " + maxDifference(lightOnlyA, lightOnlyB) + "/255");
+
+    // ---------------- V5: JSON 저장 → 새로고침 → 복원 ----------------
+    choose("mode-material"); choose("edit-b");
+    slide("mat-ks", 0.9); slide("mat-shininess", 64);
+    choose("shape-curved");
+    W.FL.setState({ camera: { azimuth: -35, elevation: 55, distance: 3.2 } });
+    var savedImage = await makeImageFile("image/png", 48, 24, "rgb(60, 90, 210)", "blue-2x1.png");
+    await W.loadUserImageFile(savedImage);
+    slide("texture-repeat", 3); slide("texture-rotation", 30);
+    tick("term-specular", false); tick("show-vectors", false);
+    slide("bump-height", 0.012);
+    check("범프 요철 높이 슬라이더 → state 반영", W.state.bumpHeight === 0.012 && el("bump-height-value").textContent === "0.012");
+    W.FL.setState({ debugTerm: 0 });
+
+    var downloaded = null;
+    W.downloadText = function (name, text) { downloaded = { name: name, text: text }; };
+    click("save-json");
+    check("저장 버튼 → JSON 파일 내용 생성(사용자 이미지 포함)",
+        downloaded !== null && downloaded.name === "fabriclight-settings.json" &&
+        JSON.parse(downloaded.text).state.texture.imageDataURL.indexOf("data:image/png;base64,") === 0);
+    var expectedState = JSON.parse(downloaded.text).state;
+    var beforeA = readViewport("A"), beforeB = readViewport("B");
+
+    await loadApp();   // 새로고침: 모든 상태가 기본값으로 돌아간 새 페이지
+    check("새로고침 후 기본 상태로 돌아감", W.state.shape === "plane" && W.state.texture.imageDataURL === null);
+    putFileInInput("load-json-file", new W.File([downloaded.text], "fabriclight-settings.json", { type: "application/json" }));
+    var restored = await waitFor(function () {
+        return W.state.shape === "curved" && W.fabricTextures.image !== null &&
+               W.loadedImageDataURL === W.state.texture.imageDataURL;
+    });
+    await sleep(50);
+    var restoredState = JSON.parse(JSON.stringify(W.state));
+    delete restoredState.debugTerm;
+    check("불러오기(파일 입력) → state가 저장값과 완전히 같음", restored && same(restoredState, expectedState),
+        restored ? "" : "복원 대기 시간 초과");
+    var afterA = readViewport("A"), afterB = readViewport("B");
+    check("복원 후 A·B 화면이 저장 전과 같음 (≤ 1/255)",
+        maxDifference(beforeA, afterA) <= 1 && maxDifference(beforeB, afterB) <= 1,
+        "A 최대 차이 " + maxDifference(beforeA, afterA) + ", B 최대 차이 " + maxDifference(beforeB, afterB));
+    check("복원 후 패널이 state를 보여 줌 (편집 B, ks 0.90, 곡면)",
+        el("edit-b").checked && el("mat-ks-value").textContent === "0.90" && el("shape-curved").checked && el("mode-material").checked);
+    check("복원 후 최종색 표시 (debugTerm 0)", W.state.debugTerm === 0);
+
+    // 이미지 파일을 읽는 중에 설정을 불러오면, 늦게 끝난 파일 읽기가 복원 결과를 덮어쓰지 않아야 한다 (검토 D2).
+    var lateBig = await makeImageFile("image/png", 2048, 2048, "rgb(200, 40, 200)", "late-magenta.png");
+    var lateLoad = W.loadUserImageFile(lateBig);
+    var restoreDuringLoad = W.restoreSettingsText(downloaded.text);
+    var overlap = await Promise.all([lateLoad, restoreDuringLoad]);
+    await sleep(200);
+    W.renderScene();
+    check("이미지 읽는 중 설정 복원 → 복원한 이미지(blue-2x1.png)가 남고, 늦은 파일 읽기는 '밀려남'",
+        W.state.texture.imageName === "blue-2x1.png" && W.loadedImageDataURL === W.state.texture.imageDataURL &&
+        overlap[0] === W.IMAGE_REQUEST_SUPERSEDED && overlap[1].ok === true,
+        "이름 " + W.state.texture.imageName + ", 결과 [" + overlap[0] + ", " + JSON.stringify(overlap[1]) + "]");
+
+    var stateBeforeBadFile = JSON.stringify(W.state);
+    alerts.length = 0;
+    var badResult = await W.restoreSettingsText("{ 잘못된 파일");
+    var notOurs = await W.restoreSettingsText(JSON.stringify({ app: "Other", state: {} }));
+    check("잘못된 파일 2종 → 거절·안내, state 그대로",
+        badResult.ok === false && notOurs.ok === false && alerts.length === 2 && JSON.stringify(W.state) === stateBeforeBadFile,
+        alerts.join(" / "));
+
+    check("검사 전체 동안 페이지 오류 0개", pageErrors.length === 0, pageErrors.join(" | "));
+    finishRun("stage3Done");
+}
+
+run().catch(function (error) {
+    record("FAIL", "검사 중 예외", String(error && error.stack || error));
+    document.getElementById("summary").textContent = "검사 중 예외로 중단";
+    window.stage3Done = true;
+});
+</script>
+</body>
+</html>

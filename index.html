@@ -1,0 +1,382 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FabricLight</title>
+<link rel="stylesheet" href="css/style.css">
+
+<!-- ================================================================
+     원단 셰이더 (수정 Phong, 단편별 조명)
+     교안 02 방식: script 태그에 넣고 initShaders()로 불러온다.
+     ================================================================ -->
+<script id="vertex-shader" type="x-shader/x-vertex">
+attribute vec4 aPosition;   // 모델 좌표계 정점 위치
+attribute vec3 aNormal;     // 모델 좌표계 법선
+attribute vec2 aTexCoord;   // UV (0~1)
+
+uniform mat4 uModelViewMatrix;    // [05 p.55-57] 모델뷰 행렬
+uniform mat4 uProjectionMatrix;   // [06 p.64-66] 원근 투영
+uniform mat3 uNormalMatrix;       // [08 p.41] 법선 변환 행렬 (js/renderer.js에서 계산)
+
+uniform float uTexRepeat;         // [09 p.59-61] UV 반복 배율
+uniform float uTexRotation;       // UV 회전각 (라디안)
+uniform vec2  uTexAspectScale;    // 사용자 이미지의 원래 종횡비 보정
+
+varying vec3 vPositionEye;  // 시점 좌표계의 표면 위치
+varying vec3 vNormalEye;    // 시점 좌표계의 법선 (단편 셰이더에서 다시 정규화)
+varying vec2 vTexCoord;
+
+void main()
+{
+    // 위치와 법선을 시점 좌표계로 옮긴다. 조명 계산은 단편 셰이더가 한다. [08 p.48-51]
+    vec4 positionEye = uModelViewMatrix * aPosition;
+    vPositionEye = positionEye.xyz;
+    vNormalEye = uNormalMatrix * aNormal;
+
+    // 텍스처 좌표 변환: 원단 중심(0.5, 0.5)을 기준으로 회전한 뒤 반복 배율을 곱한다.
+    // 정점 위치는 건드리지 않으므로 형상은 그대로다. [09 p.45, 59-61]
+    vec2 centered = aTexCoord - vec2(0.5, 0.5);
+    float cosAngle = cos(uTexRotation);
+    float sinAngle = sin(uTexRotation);
+    vec2 rotated = vec2(cosAngle * centered.x - sinAngle * centered.y,
+                        sinAngle * centered.x + cosAngle * centered.y);
+    vTexCoord = rotated * uTexRepeat * uTexAspectScale + vec2(0.5, 0.5);
+
+    gl_Position = uProjectionMatrix * positionEye;
+}
+</script>
+
+<script id="fragment-shader" type="x-shader/x-fragment">
+precision mediump float;
+
+uniform vec3  uLightPositionEye;  // 시점 좌표계의 점 광원 위치
+uniform vec3  uLightIntensity;    // 광원 RGB 색 × 세기. Ia = Id = Is 로 쓴다
+uniform float uKa;                // 주변광 계수 ka
+uniform float uKd;                // 확산 계수 kd
+uniform float uKs;                // 정반사 계수 ks
+uniform float uShininess;         // 광택 지수 s
+
+uniform float uShowAmbient;       // F6: 항을 켜면 1.0, 끄면 0.0
+uniform float uShowDiffuse;
+uniform float uShowSpecular;
+
+uniform int uDebugTerm;           // 0=최종색, 1=A, 2=D, 3=S, 4=T(텍스처 색만)
+uniform sampler2D uTexture;       // [09 p.68-69]
+
+// 범프 매핑 [10 p.24-35]: 직조 높이 맵 d(u, v)로 법선을 교란한다.
+uniform float uBumpHeight;        // 요철 높이(월드 단위). 0이면 범프 끔
+uniform sampler2D uBumpMap;       // 직조 높이 맵 (R 채널 = d, 0~1)
+uniform float uBumpTexel;         // 높이 맵 한 텍셀 간격 (1/256)
+uniform mat2 uBumpUVMatrix;       // 원단 UV → 텍스처 좌표 변환 M (반복·회전·종횡비)
+uniform vec3 uBumpBitangentEye;   // 원단의 v 방향(모델 +y)을 시점 좌표계로 옮긴 벡터
+
+varying vec3 vPositionEye;
+varying vec3 vNormalEye;
+varying vec2 vTexCoord;
+
+// n' = n − h·(∂d/∂x)·T − h·(∂d/∂y)·B   (교안 10 p.29-32의 법선 교란, 지구 과제와 같은 방식)
+vec3 bumpNormal(vec3 N)
+{
+    if (uBumpHeight <= 0.0) {
+        return N;
+    }
+    // 미분은 표본 차이로 근사한다 (교안 10 p.33). 양옆 한 텍셀씩의 중앙 차분.
+    float e = uBumpTexel;
+    float dddtx = (texture2D(uBumpMap, vTexCoord + vec2(e, 0.0)).r - texture2D(uBumpMap, vTexCoord - vec2(e, 0.0)).r) / (2.0 * e);
+    float dddty = (texture2D(uBumpMap, vTexCoord + vec2(0.0, e)).r - texture2D(uBumpMap, vTexCoord - vec2(0.0, e)).r) / (2.0 * e);
+    // 텍스처 좌표 t = M(uv − 0.5) + 0.5 이므로 uv 기준 기울기는 Mᵀ∇t d (행벡터 × 행렬).
+    vec2 gradUV = vec2(dddtx, dddty) * uBumpUVMatrix;
+    // 이 원단 곡면은 v 방향으로 휘지 않아 B는 모델 +y 그대로이고, T = B × N 이 u 방향 접선이다.
+    // shortcut: 높이가 y로도 변하는 곡면이면 정점마다 탄젠트를 attribute로 넘겨야 한다.
+    vec3 B = normalize(uBumpBitangentEye);
+    vec3 T = cross(B, N);
+    // uv 0~1이 월드 2 단위이므로 월드 기준 기울기는 gradUV의 절반.
+    return normalize(N - uBumpHeight * 0.5 * (gradUV.x * T + gradUV.y * B));
+}
+
+void main()
+{
+    // 보간된 벡터는 길이가 1이 아닐 수 있으므로 단편마다 정규화한다. [08 p.48-51]
+    // 모든 벡터는 시점 좌표계다. 시점 좌표계에서 카메라는 원점에 있다.
+    vec3 N = bumpNormal(normalize(vNormalEye));           // 법선 (범프를 켜면 교란된 법선)
+    vec3 L = normalize(uLightPositionEye - vPositionEye); // 표면 → 광원
+    vec3 V = normalize(-vPositionEye);                    // 표면 → 카메라
+    vec3 H = normalize(L + V);                            // 중간 벡터 (수정 Phong)
+
+    // ───────── ★ 1: 수정 Phong 세 항 [08 p.20-30] ─────────
+    // (사용자가 교안과 예제 코드를 참고해 직접 작성)
+    // 쓸 수 있는 값
+    //   N, L, V, H          위에서 구한 단위 벡터
+    //   uLightIntensity     Ia = Id = Is (vec3)
+    //   uKa, uKd, uKs       주변광·확산·정반사 계수 (float)
+    //   uShininess          광택 지수 s (float)
+    // 식 (제안서 3장)
+    //   A = ka · Ia
+    //   D = kd · Id · max(N·L, 0)
+    //   S = ks · Is · max(N·H, 0)^s      단, N·L ≤ 0 이면 S = 0
+    // GLSL 함수: 내적 dot(a, b), 큰 값 max(a, b), 거듭제곱 pow(x, y)
+    // 거리 감쇠는 넣지 않는다.
+    float NdotL = dot(N, L);
+    vec3 A = uKa * uLightIntensity;                         // 주변광: 방향과 무관
+    vec3 D = uKd * uLightIntensity * max(NdotL, 0.0);       // 확산: 빛이 비스듬할수록 cos만큼 약해짐
+    vec3 S = vec3(0.0);                                     // 정반사: 빛이 표면 앞쪽에 있을 때만
+    if (NdotL > 0.0) {
+        S = uKs * uLightIntensity * pow(max(dot(N, H), 0.0), uShininess);
+    }
+    // ───────── ★ 1 끝 ─────────
+
+    // F6: 꺼진 항은 0으로 만든다.
+    A = A * uShowAmbient;
+    D = D * uShowDiffuse;
+    S = S * uShowSpecular;
+
+    // 조명 결합식 C = T ⊙ (A + D) + S   (⊙는 RGB 성분별 곱)
+    vec3 T = texture2D(uTexture, vTexCoord).rgb;
+    vec3 C = T * (A + D) + S;
+
+    // 검증용 출력: 항 값을 후처리 없이 그대로 내보낸다.
+    if (uDebugTerm == 1) { C = A; }
+    else if (uDebugTerm == 2) { C = D; }
+    else if (uDebugTerm == 3) { C = S; }
+    else if (uDebugTerm == 4) { C = T; }
+
+    gl_FragColor = vec4(C, 1.0);
+}
+</script>
+
+<!-- 광원 위치 표시와 N·L 선을 그리는 단색 셰이더 -->
+<script id="line-vertex-shader" type="x-shader/x-vertex">
+attribute vec4 aPosition;
+uniform mat4 uModelViewMatrix;
+uniform mat4 uProjectionMatrix;
+uniform float uPointSize;
+
+void main()
+{
+    gl_Position = uProjectionMatrix * uModelViewMatrix * aPosition;
+    gl_PointSize = uPointSize;
+}
+</script>
+
+<script id="line-fragment-shader" type="x-shader/x-fragment">
+precision mediump float;
+uniform vec4 uColor;
+
+void main()
+{
+    gl_FragColor = uColor;
+}
+</script>
+
+<!-- 교수님 예제 라이브러리 (수정하지 않음, 출처는 lib/출처.md) -->
+<script src="lib/webgl-utils.js"></script>
+<script src="lib/initShaders.js"></script>
+<script src="lib/MV.js"></script>
+
+<script src="js/state.js"></script>
+<script src="js/mesh.js"></script>
+<script src="js/texture.js"></script>
+<script src="js/renderer.js"></script>
+<script src="js/ui.js"></script>
+<script src="js/main.js"></script>
+</head>
+
+<body>
+<div class="app">
+
+  <section class="stage">
+    <header class="title-bar">
+      <h1>FabricLight</h1>
+      <span class="subtitle">WebGL 기반 원단의 조명과 표면 특성 시각화</span>
+    </header>
+
+    <div class="canvas-wrap">
+      <canvas id="gl-canvas" width="1280" height="720">
+        이 브라우저는 HTML5 canvas를 지원하지 않습니다.
+      </canvas>
+      <div class="view-divider"></div>
+      <div class="view-label" id="view-label-a">A</div>
+      <div class="view-label" id="view-label-b">B</div>
+    </div>
+
+    <div class="stage-footer">
+      <span>드래그: 회전 · 휠: 확대·축소 · 두 화면의 카메라와 형상은 항상 같다</span>
+      <span class="legend">
+        <span class="legend-item"><i class="swatch swatch-normal"></i>법선 N</span>
+        <span class="legend-item"><i class="swatch swatch-light"></i>광원 방향 L</span>
+        <span class="legend-item"><i class="swatch swatch-marker"></i>광원 위치</span>
+      </span>
+    </div>
+  </section>
+
+  <aside class="panel">
+
+    <!-- F5 -->
+    <section class="card">
+      <h2>A/B 비교 <span class="tag">F5</span></h2>
+      <div class="choice-row">
+        <label><input type="radio" name="compare-mode" id="mode-light" value="light"> 조명 비교</label>
+        <label><input type="radio" name="compare-mode" id="mode-material" value="material"> 재질 비교</label>
+      </div>
+      <p class="note" id="mode-note"></p>
+      <div class="choice-row">
+        <span class="choice-title">편집 대상</span>
+        <label><input type="radio" name="active-view" id="edit-a" value="A"> A</label>
+        <label><input type="radio" name="active-view" id="edit-b" value="B"> B</label>
+      </div>
+      <div class="button-row">
+        <button type="button" id="copy-a-to-b">A 설정을 B에 복사</button>
+      </div>
+      <div class="button-row">
+        <button type="button" id="save-json">설정 저장 (JSON)</button>
+        <button type="button" id="load-json">설정 불러오기</button>
+        <input type="file" id="load-json-file" accept="application/json,.json" hidden>
+      </div>
+    </section>
+
+    <!-- F1 -->
+    <section class="card">
+      <h2>광원 <span class="tag">F1</span> <span class="scope" id="light-scope"></span></h2>
+      <div class="slider-row">
+        <label for="light-x">위치 X</label>
+        <input type="range" id="light-x" min="-3" max="3" step="0.05">
+        <output id="light-x-value"></output>
+      </div>
+      <div class="slider-row">
+        <label for="light-y">위치 Y</label>
+        <input type="range" id="light-y" min="-2" max="4" step="0.05">
+        <output id="light-y-value"></output>
+      </div>
+      <div class="slider-row">
+        <label for="light-z">위치 Z</label>
+        <input type="range" id="light-z" min="-3" max="3" step="0.05">
+        <output id="light-z-value"></output>
+      </div>
+      <div class="slider-row">
+        <label for="light-r">색 R</label>
+        <input type="range" id="light-r" min="0" max="1" step="0.01">
+        <output id="light-r-value"></output>
+      </div>
+      <div class="slider-row">
+        <label for="light-g">색 G</label>
+        <input type="range" id="light-g" min="0" max="1" step="0.01">
+        <output id="light-g-value"></output>
+      </div>
+      <div class="slider-row">
+        <label for="light-b">색 B</label>
+        <input type="range" id="light-b" min="0" max="1" step="0.01">
+        <output id="light-b-value"></output>
+      </div>
+      <div class="slider-row">
+        <label for="light-intensity">세기</label>
+        <input type="range" id="light-intensity" min="0" max="2" step="0.01">
+        <output id="light-intensity-value"></output>
+      </div>
+      <p class="note">Y가 원단 위쪽 방향이다. 원단은 X·Z 평면(−1~1)에 놓여 있다.</p>
+    </section>
+
+    <!-- F2 -->
+    <section class="card">
+      <h2>표면 특성 <span class="tag">F2</span> <span class="scope" id="material-scope"></span></h2>
+      <div class="slider-row">
+        <label for="mat-ka">주변광 ka</label>
+        <input type="range" id="mat-ka" min="0" max="1" step="0.01">
+        <output id="mat-ka-value"></output>
+      </div>
+      <div class="slider-row">
+        <label for="mat-kd">확산 kd</label>
+        <input type="range" id="mat-kd" min="0" max="1" step="0.01">
+        <output id="mat-kd-value"></output>
+      </div>
+      <div class="slider-row">
+        <label for="mat-ks">정반사 ks</label>
+        <input type="range" id="mat-ks" min="0" max="1" step="0.01">
+        <output id="mat-ks-value"></output>
+      </div>
+      <div class="slider-row">
+        <label for="mat-shininess">광택 지수 s</label>
+        <input type="range" id="mat-shininess" min="1" max="256" step="1">
+        <output id="mat-shininess-value"></output>
+      </div>
+      <div class="button-row">
+        <button type="button" id="preset-matte">무광형 (예시)</button>
+        <button type="button" id="preset-mid">중간 광택형 (예시)</button>
+        <button type="button" id="preset-glossy">유광형 (예시)</button>
+      </div>
+      <div class="button-row">
+        <button type="button" id="reset-material">표면 특성 초기화</button>
+      </div>
+      <p class="note">세 설정은 예시값이다. 실제 원단을 측정한 값이 아니다.</p>
+    </section>
+
+    <!-- F3 -->
+    <section class="card">
+      <h2>원단 텍스처 <span class="tag">F3</span> <span class="scope">A·B 공통</span></h2>
+      <div class="select-row">
+        <label for="texture-kind">무늬</label>
+        <select id="texture-kind">
+          <option value="check">체크</option>
+          <option value="stripe">스트라이프</option>
+          <option value="grid">격자</option>
+          <option value="white">무지 (흰색)</option>
+          <option value="image" id="texture-kind-image" disabled>사용자 이미지</option>
+        </select>
+      </div>
+      <div class="button-row">
+        <button type="button" id="texture-file-button">이미지 선택 (PNG·JPEG)</button>
+        <input type="file" id="texture-file" accept="image/png,image/jpeg" hidden>
+      </div>
+      <p class="note" id="texture-image-name">선택한 이미지 없음. 이미지는 이 브라우저 안에서만 처리한다.</p>
+      <div class="slider-row">
+        <label for="texture-repeat">반복 배율</label>
+        <input type="range" id="texture-repeat" min="1" max="16" step="1">
+        <output id="texture-repeat-value"></output>
+      </div>
+      <div class="slider-row">
+        <label for="texture-rotation">회전 (°)</label>
+        <input type="range" id="texture-rotation" min="0" max="360" step="5">
+        <output id="texture-rotation-value"></output>
+      </div>
+    </section>
+
+    <!-- 범프 매핑 (교안 10장) -->
+    <section class="card">
+      <h2>직조 요철 <span class="tag">범프</span> <span class="scope">A·B 공통</span></h2>
+      <div class="slider-row">
+        <label for="bump-height">요철 높이</label>
+        <input type="range" id="bump-height" min="0" max="0.02" step="0.001">
+        <output id="bump-height-value"></output>
+      </div>
+      <p class="note">평직처럼 올록볼록한 높이 맵으로 법선만 교란한다(범프 매핑). 형상은 그대로다. 0이면 끈다.</p>
+    </section>
+
+    <!-- F4 -->
+    <section class="card">
+      <h2>관측 <span class="tag">F4</span> <span class="scope">A·B 공통</span></h2>
+      <div class="choice-row">
+        <span class="choice-title">형상</span>
+        <label><input type="radio" name="shape" id="shape-plane" value="plane"> 평면</label>
+        <label><input type="radio" name="shape" id="shape-curved" value="curved"> 곡면</label>
+      </div>
+      <div class="button-row">
+        <button type="button" id="reset-view">기본 시점으로</button>
+      </div>
+    </section>
+
+    <!-- F6 -->
+    <section class="card">
+      <h2>조명 원리 보기 <span class="tag">F6</span> <span class="scope">A·B 공통</span></h2>
+      <div class="check-column">
+        <label><input type="checkbox" id="term-ambient"> 주변광 항 A</label>
+        <label><input type="checkbox" id="term-diffuse"> 확산 항 D</label>
+        <label><input type="checkbox" id="term-specular"> 정반사 항 S</label>
+        <label><input type="checkbox" id="show-vectors"> 법선(N)·광원 방향(L) 선 표시</label>
+      </div>
+      <p class="note">C = T ⊙ (A + D) + S. 끈 항은 0으로 계산한다.</p>
+    </section>
+
+  </aside>
+</div>
+</body>
+</html>

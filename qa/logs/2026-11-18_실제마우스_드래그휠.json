@@ -1,0 +1,7 @@
+{"measured":"내장 브라우저(Chromium) 실제 마우스 입력(Claude_Browser computer 도구)",
+ "before":{"azimuth":20,"elevation":40,"distance":4},
+ "drag":"(200,250)->(260,280) 화면 좌표(800x600 기준)",
+ "afterDrag":{"azimuth":-10.800000000000002,"elevation":55.2,"distance":4},
+ "wheel":"아래로 3칸 at (200,250)",
+ "afterWheel":{"azimuth":-10.800000000000002,"elevation":55.2,"distance":5.399435230304013},
+ "pageScrollY":0}

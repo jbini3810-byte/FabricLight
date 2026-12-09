@@ -1,0 +1,22 @@
+{
+  "browserVersion": "Chrome/158.0.8127.108",
+  "finishedAt": "2026-12-09T05:31:04.595Z",
+  "seconds": 600,
+  "result": {
+    "measured": "브라우저는 userAgent·renderer 항목으로 구분",
+    "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+    "renderer": "ANGLE (Apple, ANGLE Metal Renderer: Apple M2, Unspecified Version)",
+    "canvas": "1280x720",
+    "cssSize": "1180x664",
+    "devicePixelRatio": 1.7999999523162842,
+    "visibilityAtEnd": "visible",
+    "durationSeconds": 600.01,
+    "totalFrames": 35985,
+    "averageFps": 59.97,
+    "minOneSecondFps": 44.6,
+    "maxOneSecondFps": 60.06,
+    "errorCount": 0,
+    "glErrors": 0,
+    "errors": []
+  }
+}

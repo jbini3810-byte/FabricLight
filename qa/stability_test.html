@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>FabricLight FPS·안정성 측정</title>
+<style>
+  body { font: 14px/1.5 -apple-system, "Apple SD Gothic Neo", sans-serif; margin: 16px; background: #fafaf7; color: #222; }
+  iframe { width: 1600px; height: 900px; border: 1px solid #ccc; }
+  pre { background: #fff; border: 1px solid #ddd; padding: 8px; max-width: 1100px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>FabricLight FPS·안정성 측정 (V6)</h1>
+<p>사용: <code>http://localhost:8765/qa/stability_test.html?seconds=30</code> (FPS) 또는 <code>?seconds=600</code> (10분 안정성).
+이 탭을 앞에 띄워 둔 채 기다린다(뒤로 가면 브라우저가 프레임을 줄여 값이 틀어진다).
+매 프레임 카메라·광원을 바꾸고, 1초마다 형상·무늬·비교 모드·조명 항을 돌려 가며 실제 앱의 렌더 루프로 그리게 한다.
+캔버스 내부 해상도는 앱 그대로 1280×720(두 화면).</p>
+<pre id="status">준비 중…</pre>
+<iframe id="app"></iframe>
+
+<script>
+"use strict";
+var params = new URLSearchParams(location.search);
+var durationSeconds = Number(params.get("seconds") || 30);
+var statusBox = document.getElementById("status");
+var frame = document.getElementById("app");
+window.stabilityDone = false;
+
+frame.onload = function () {
+    var W = frame.contentWindow;
+    var errors = [];
+    W.addEventListener("error", function (event) { errors.push("error: " + event.message); });
+    W.addEventListener("unhandledrejection", function (event) { errors.push("unhandledrejection: " + String(event.reason)); });
+    var originalError = W.console.error;
+    W.console.error = function () { errors.push("console.error: " + Array.prototype.join.call(arguments, " ")); originalError.apply(W.console, arguments); };
+    W.alert = function (message) { errors.push("alert: " + message); };
+
+    var kinds = ["check", "stripe", "grid", "white"];
+    var start = performance.now();
+    var lastSecond = start;
+    var framesThisSecond = 0;
+    var perSecondFps = [];
+    var totalFrames = 0;
+    var glErrors = 0;
+    var step = 0;
+
+    function driveFrame(now) {
+        var elapsed = (now - start) / 1000;
+        var state = W.state;
+        state.camera.azimuth = 20 + 60 * Math.sin(elapsed * 0.7);
+        state.camera.elevation = 40 + 20 * Math.sin(elapsed * 0.45);
+        state.views.A.light.position[0] = 1.5 * Math.sin(elapsed * 1.3);
+        state.views.B.light.position[2] = 1.5 * Math.cos(elapsed * 1.1);
+        W.requestRender();
+        totalFrames++;
+        framesThisSecond++;
+
+        if (now - lastSecond >= 1000) {
+            perSecondFps.push(framesThisSecond * 1000 / (now - lastSecond));
+            framesThisSecond = 0;
+            lastSecond = now;
+            step++;
+            // 1초마다 다른 기능을 돌려 가며 바꾼다.
+            state.shape = step % 2 === 0 ? "plane" : "curved";
+            state.texture.kind = kinds[step % kinds.length];
+            state.texture.repeat = 1 + (step % 8);
+            state.texture.rotation = (step * 30) % 360;
+            W.setCompareMode(step % 3 === 0 ? "material" : "light");
+            state.terms.specular = step % 4 !== 1;
+            state.showVectors = step % 5 !== 2;
+            state.bumpHeight = step % 2 === 0 ? 0.015 : 0;   // 범프 매핑도 번갈아 켠다 (켜면 텍스처 4번 더 읽음)
+            var glError = W.gl.getError();
+            if (glError !== 0) { glErrors++; errors.push("gl.getError: " + glError); }
+            statusBox.textContent = "경과 " + Math.round(elapsed) + " / " + durationSeconds + "초 · 직전 1초 FPS " +
+                perSecondFps[perSecondFps.length - 1].toFixed(1) + " · 오류 " + errors.length;
+        }
+
+        if (elapsed < durationSeconds) {
+            W.requestAnimationFrame(driveFrame);
+        } else {
+            var totalSeconds = (now - start) / 1000;
+            var result = {
+                measured: "브라우저는 userAgent·renderer 항목으로 구분",
+                userAgent: navigator.userAgent,
+                renderer: (function () {
+                    var info = W.gl.getExtension("WEBGL_debug_renderer_info");
+                    return info ? W.gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : W.gl.getParameter(W.gl.RENDERER);
+                })(),
+                canvas: W.canvas.width + "x" + W.canvas.height,
+                cssSize: W.canvas.clientWidth + "x" + W.canvas.clientHeight,
+                devicePixelRatio: window.devicePixelRatio,
+                visibilityAtEnd: document.visibilityState,
+                durationSeconds: Number(totalSeconds.toFixed(2)),
+                totalFrames: totalFrames,
+                averageFps: Number((totalFrames / totalSeconds).toFixed(2)),
+                minOneSecondFps: Number(Math.min.apply(null, perSecondFps).toFixed(2)),
+                maxOneSecondFps: Number(Math.max.apply(null, perSecondFps).toFixed(2)),
+                errorCount: errors.length,
+                glErrors: glErrors,
+                errors: errors.slice(0, 20)
+            };
+            window.stabilityResult = result;
+            window.stabilityDone = true;
+            statusBox.textContent = JSON.stringify(result, null, 2);
+        }
+    }
+    setTimeout(function () { W.requestAnimationFrame(driveFrame); }, 300);
+};
+// 캐시에 옛 js가 남아 있으면 수정 전 코드로 재게 된다. 모두 새로 받은 뒤 연다.
+(async function () {
+    var files = ["../index.html", "../js/state.js", "../js/mesh.js", "../js/texture.js", "../js/renderer.js",
+                 "../js/ui.js", "../js/main.js", "../lib/webgl-utils.js", "../lib/initShaders.js", "../lib/MV.js"];
+    for (var i = 0; i < files.length; i++) { await fetch(files[i], { cache: "reload" }); }
+    frame.src = "../index.html?t=" + Date.now();
+})();
+</script>
+</body>
+</html>

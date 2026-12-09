@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>FabricLight 2단계 자동 검증</title>
+<style>
+  body { font: 14px/1.5 -apple-system, "Apple SD Gothic Neo", sans-serif; margin: 16px; background: #fafaf7; color: #222; }
+  table { border-collapse: collapse; width: 100%; max-width: 1100px; }
+  td, th { border: 1px solid #ddd; padding: 4px 8px; text-align: left; vertical-align: top; }
+  .PASS { color: #1b7f3b; font-weight: 600; }
+  .FAIL { color: #b3261e; font-weight: 600; }
+  .INFO { color: #555; }
+  iframe { width: 1600px; height: 900px; border: 1px solid #ccc; }
+  #summary { font-size: 16px; font-weight: 600; margin: 8px 0; }
+</style>
+</head>
+<body>
+<h1>FabricLight 2단계 자동 검증 (조명·법선·카메라)</h1>
+<p>실행: <code>cd output/FabricLight_구현 &amp;&amp; python3 -m http.server 8765</code> → <code>http://localhost:8765/qa/stage2_test.html</code>.
+실제 index.html을 iframe에 열고 GPU 결과를 <code>readPixels</code>로 읽는다. 조명 항은 검증용 출력(debugTerm 1=A, 2=D, 3=S)으로 후처리 없이 읽는다.
+원단 중심(월드 원점)은 카메라가 늘 바라보는 점이라 viewport 중앙 픽셀에 온다. 기준은 <code>qa/단계2_검증계획.md</code>, 허용오차 ±0.02.</p>
+<div id="summary">실행 중…</div>
+<table id="results"><thead><tr><th>결과</th><th>항목</th><th>근거</th></tr></thead><tbody></tbody></table>
+<h2>대상 페이지</h2>
+<iframe id="app"></iframe>
+
+<script src="test_common.js"></script>
+<script>
+"use strict";
+window.stage2Results = results;
+window.stage2Done = false;
+
+var TOLERANCE = 0.02;
+var CURVE_SLOPE_AT_CENTER = 0.15 * 1.5 * Math.PI;                       // ∂h/∂x at x = 0
+var CURVED_CENTER_NL = 1 / Math.sqrt(1 + CURVE_SLOPE_AT_CENTER * CURVE_SLOPE_AT_CENTER);   // 0.8166
+
+// 조건을 전부 명시한 장면. A·B에 같은 광원·재질을 넣는다.
+function scene(options) {
+    var light = { position: options.light, color: options.color || [1, 1, 1], intensity: 1 };
+    var material = options.material;
+    W.FL.setState({
+        shape: options.shape || "plane",
+        camera: options.camera || W.createDefaultCamera(),
+        showVectors: false,
+        debugTerm: options.debugTerm,
+        terms: options.terms || { ambient: true, diffuse: true, specular: true },
+        texture: { kind: options.texture || "white", repeat: options.repeat || 1, rotation: 0 },
+        views: { A: { light: light, material: material }, B: { light: light, material: material } }
+    });
+}
+
+function centerValue(image) {
+    var p = pixelAt(image, Math.floor(image.width / 2), Math.floor(image.height / 2));
+    return [p[0] / 255, p[1] / 255, p[2] / 255];
+}
+function format(values) { return "(" + values.map(function (v) { return v.toFixed(3); }).join(", ") + ")"; }
+function closeTo(values, expected, tolerance) {
+    return values.every(function (v, i) { return Math.abs(v - expected[i]) <= tolerance; });
+}
+
+// 원단이 덮은 픽셀 표시: 흰 텍스처 색만 그려 흰색인 곳. 가장자리(배경과 섞인 픽셀)는 한 칸 깎아 낸다.
+// 광원 표시(흰 점)가 섞이지 않도록 광원을 원단 중심 바로 아래 (0, −0.1, 0)에 둔다. 원단 위의 어느 카메라에서도 원단에 가려진다.
+// (처음엔 (0, −2, 0)에 두었는데, 기본 카메라에서 그 점이 원단 앞 가장자리 밖으로 보여 원단으로 잘못 잡혔다.)
+function fabricMask(shape, camera) {
+    scene({ shape: shape, camera: camera, light: [0, -0.1, 0], debugTerm: 4, material: W.createDefaultMaterial() });
+    var image = readViewport("A");
+    var inside = new Uint8Array(image.width * image.height);
+    for (var y = 0; y < image.height; y++) {
+        for (var x = 0; x < image.width; x++) {
+            inside[y * image.width + x] = pixelAt(image, x, y)[0] > 250 ? 1 : 0;
+        }
+    }
+    var eroded = new Uint8Array(inside.length);
+    for (var y2 = 1; y2 < image.height - 1; y2++) {
+        for (var x2 = 1; x2 < image.width - 1; x2++) {
+            var i = y2 * image.width + x2;
+            eroded[i] = inside[i] && inside[i - 1] && inside[i + 1] && inside[i - image.width] && inside[i + image.width] ? 1 : 0;
+        }
+    }
+    return { cells: eroded, width: image.width, height: image.height };
+}
+
+// 마스크 안 픽셀에 대해 채널별 최대·최소, 빨강 채널 최대 위치
+function maskStats(image, mask) {
+    var max = [0, 0, 0], min = [255, 255, 255], argmax = { x: -1, y: -1 }, count = 0;
+    for (var y = 0; y < image.height; y++) {
+        for (var x = 0; x < image.width; x++) {
+            if (!mask.cells[y * image.width + x]) { continue; }
+            var p = pixelAt(image, x, y);
+            count++;
+            for (var c = 0; c < 3; c++) {
+                if (p[c] > max[c]) { max[c] = p[c]; if (c === 0) { argmax = { x: x, y: y }; } }
+                if (p[c] < min[c]) { min[c] = p[c]; }
+            }
+        }
+    }
+    return { max: max, min: min, argmax: argmax, count: count };
+}
+function countAtLeast(image, mask, threshold) {
+    var count = 0;
+    for (var y = 0; y < image.height; y++) {
+        for (var x = 0; x < image.width; x++) {
+            if (mask.cells[y * image.width + x] && pixelAt(image, x, y)[0] >= threshold) { count++; }
+        }
+    }
+    return count;
+}
+
+// 월드 점이 viewport 안 어느 픽셀에 오는지 (광원 표시 점 주변을 비교에서 빼기 위해)
+function projectToViewport(view, worldPoint) {
+    var r = W.viewportRectangle(view);
+    var projection = W.perspective(W.CAMERA_FIELD_OF_VIEW, r.width / r.height, W.CAMERA_NEAR, W.CAMERA_FAR);
+    var clip = W.mult(W.mult(projection, W.createViewMatrix(W.state.camera)),
+                      W.vec4(worldPoint[0], worldPoint[1], worldPoint[2], 1));
+    return { x: (clip[0] / clip[3] + 1) / 2 * r.width, y: (clip[1] / clip[3] + 1) / 2 * r.height };
+}
+
+// =================================================================
+async function run() {
+    await refreshAppFiles();
+    await loadApp();
+    check("초기화: 최종색 표시(debugTerm 0), 페이지 오류 0", W.state.debugTerm === 0 && pageErrors.length === 0, pageErrors.join(" | "));
+
+    var noAmbientNoSpecular = { ambient: false, diffuse: true, specular: false };
+    var diffuseOnly = { ka: 0, kd: 1, ks: 0, shininess: 8 };
+
+    // ---------------- V2 확산 ----------------
+    [[0, [0, 2, 0], 1.0], [60, [2 * Math.sin(Math.PI / 3), 2 * Math.cos(Math.PI / 3), 0], 0.5], [90, [2, 0, 0], 0.0]]
+        .forEach(function (item) {
+            scene({ light: item[1], debugTerm: 2, terms: noAmbientNoSpecular, material: diffuseOnly });
+            var d = centerValue(readViewport("A"));
+            check("V2 확산 입사각 " + item[0] + "° → D = " + item[2].toFixed(1), closeTo(d, [item[2], item[2], item[2]], TOLERANCE),
+                "광원 " + format(item[1]) + ", 중앙 D " + format(d));
+        });
+
+    // ---------------- ★2·★3 ----------------
+    scene({ shape: "curved", light: [0, 2, 0], debugTerm: 2, terms: noAmbientNoSpecular, material: diffuseOnly });
+    var curvedD = centerValue(readViewport("A"));
+    check("★2 곡면 중심, 광원 바로 위 → D = " + CURVED_CENTER_NL.toFixed(4),
+        closeTo(curvedD, [CURVED_CENTER_NL, CURVED_CENTER_NL, CURVED_CENTER_NL], TOLERANCE), "중앙 D " + format(curvedD));
+
+    var normalWorld = [-CURVE_SLOPE_AT_CENTER * CURVED_CENTER_NL, CURVED_CENTER_NL, 0];   // 모델 (−s, 0, 1)/|·| → 월드 (x, z, −y)
+    var alongNormal = normalWorld.map(function (v) { return 2 * v; });
+    scene({ shape: "curved", light: alongNormal, debugTerm: 2, terms: noAmbientNoSpecular, material: diffuseOnly });
+    var alongD = centerValue(readViewport("A"));
+    check("★2 부호: 곡면 법선 방향에 광원 → D = 1", closeTo(alongD, [1, 1, 1], TOLERANCE),
+        "광원 " + format(alongNormal) + ", 중앙 D " + format(alongD));
+
+    var cameras = [];
+    [0, 90, 200].forEach(function (azimuth) {
+        [20, 70].forEach(function (elevation) { cameras.push({ azimuth: azimuth, elevation: elevation, distance: 4 }); });
+    });
+    var light60 = [2 * Math.sin(Math.PI / 3), 2 * Math.cos(Math.PI / 3), 0];
+    var planeValues = cameras.map(function (camera) {
+        scene({ camera: camera, light: light60, debugTerm: 2, terms: noAmbientNoSpecular, material: diffuseOnly });
+        return centerValue(readViewport("A"))[0];
+    });
+    check("★3 카메라 무관성: 평면 60°, 카메라 6방향 모두 D = 0.5",
+        planeValues.every(function (v) { return Math.abs(v - 0.5) <= TOLERANCE; }),
+        "D = [" + planeValues.map(function (v) { return v.toFixed(3); }).join(", ") + "]");
+    // 곡면은 고도각 20°에서 원점이 앞쪽 주름에 가려질 수 있다. 방위각 90°·고도각 20°이면 x ≈ 0.3에서
+    // 주름 높이 0.15·sin(1.5π·0.3) = 0.148이 시선 높이 0.3·tan20° = 0.109보다 높아 중앙 픽셀이 다른 표면 점이 된다.
+    // 그래서 곡면은 원점이 보이는 고도각 45°·70°로 잰다. 기준값(±0.02)은 그대로다.
+    var curvedCameras = [];
+    [0, 90, 200].forEach(function (azimuth) {
+        [45, 70].forEach(function (elevation) { curvedCameras.push({ azimuth: azimuth, elevation: elevation, distance: 4 }); });
+    });
+    var curvedValues = curvedCameras.map(function (camera) {
+        scene({ shape: "curved", camera: camera, light: [0, 2, 0], debugTerm: 2, terms: noAmbientNoSpecular, material: diffuseOnly });
+        return centerValue(readViewport("A"))[0];
+    });
+    check("★2+★3: 곡면, 카메라 6방향(고도각 45°·70°) 모두 D = " + CURVED_CENTER_NL.toFixed(4),
+        curvedValues.every(function (v) { return Math.abs(v - CURVED_CENTER_NL) <= TOLERANCE; }),
+        "D = [" + curvedValues.map(function (v) { return v.toFixed(3); }).join(", ") + "]");
+
+    // ---------------- 주변광 A ----------------
+    var planeMask = fabricMask("plane", W.createDefaultCamera());
+    scene({ light: [0.8, 1.2, 0.6], color: [1, 0.5, 0.25], debugTerm: 1, material: { ka: 0.5, kd: 0.7, ks: 0.3, shininess: 32 } });
+    var ambient = maskStats(readViewport("A"), planeMask);
+    var ambientMax = ambient.max.map(function (v) { return v / 255; });
+    var ambientSpread = Math.max(ambient.max[0] - ambient.min[0], ambient.max[1] - ambient.min[1], ambient.max[2] - ambient.min[2]) / 255;
+    check("주변광 A = ka·광원색 = (0.5, 0.25, 0.125), 원단 전체에서 같음",
+        closeTo(ambientMax, [0.5, 0.25, 0.125], 0.01) && ambientSpread <= 0.01,
+        "값 " + format(ambientMax) + ", 최대−최소 " + ambientSpread.toFixed(3) + " (" + ambient.count + "픽셀)");
+
+    // ---------------- V3 정반사 ----------------
+    var specularOnly = { ambient: false, diffuse: false, specular: true };
+    scene({ light: [0, 2, 0], debugTerm: 3, terms: specularOnly, material: { ka: 0.2, kd: 0.7, ks: 0, shininess: 32 } });
+    var noSpecular = maskStats(readViewport("A"), planeMask);
+    check("V3 ks = 0 → 원단 전체 S ≤ 1/255", Math.max.apply(null, noSpecular.max) <= 1, "최대 " + noSpecular.max.join(","));
+
+    var highlightCounts = {};
+    [8, 32, 128].forEach(function (shininess) {
+        scene({ light: [0, 2, 0], debugTerm: 3, terms: specularOnly, material: { ka: 0, kd: 0, ks: 1, shininess: shininess } });
+        var image = readViewport("A");
+        var stats = maskStats(image, planeMask);
+        highlightCounts[shininess] = { count: countAtLeast(image, planeMask, stats.max[0] * 0.5), max: stats.max[0] / 255 };
+    });
+    check("V3 광택 지수 8 > 32 > 128 → '최대값 50% 이상' 픽셀 수 감소",
+        highlightCounts[8].count > highlightCounts[32].count && highlightCounts[32].count > highlightCounts[128].count,
+        [8, 32, 128].map(function (s) {
+            return "s=" + s + ": " + highlightCounts[s].count + "픽셀 (최대 " + highlightCounts[s].max.toFixed(3) + ")";
+        }).join(", "));
+
+    // 위 광원 (0, 2, 0)은 기본 카메라에서 거울 반사점이 z ≈ 1.26으로 원단 밖이라 하이라이트 꼬리만 잰다.
+    // 반사점이 원단 안(x ≈ 0.13, z ≈ 0.51)에 오는 광원으로 한 번 더 잰다. 기준은 같다.
+    var insideCounts = {};
+    [8, 32, 128].forEach(function (shininess) {
+        scene({ light: [-0.3, 1.2, -0.6], debugTerm: 3, terms: specularOnly, material: { ka: 0, kd: 0, ks: 1, shininess: shininess } });
+        var image = readViewport("A");
+        var stats = maskStats(image, planeMask);
+        insideCounts[shininess] = { count: countAtLeast(image, planeMask, stats.max[0] * 0.5), max: stats.max[0] / 255 };
+    });
+    check("V3 (반사점이 원단 안) 광택 지수 8 > 32 > 128 → 하이라이트 픽셀 수 감소, 최대값 ≈ ks",
+        insideCounts[8].count > insideCounts[32].count && insideCounts[32].count > insideCounts[128].count &&
+        [8, 32, 128].every(function (s) { return insideCounts[s].max > 0.95; }),
+        [8, 32, 128].map(function (s) {
+            return "s=" + s + ": " + insideCounts[s].count + "픽셀 (최대 " + insideCounts[s].max.toFixed(3) + ")";
+        }).join(", "));
+
+    // 곡면 정반사 (검토 맹점 2): 곡면 중심 법선 방향에 카메라와 광원을 함께 두면 L = V = N이라 H = N, S = ks.
+    // 법선 (−0.577, 0.817, 0) → 카메라 방위각 −90°, 고도각 asin(0.8166) = 54.74°. −x 쪽은 골이라 원점이 가려지지 않는다.
+    scene({ shape: "curved", camera: { azimuth: -90, elevation: Math.asin(CURVED_CENTER_NL) * 180 / Math.PI, distance: 4 },
+            light: alongNormal, debugTerm: 3, terms: specularOnly, material: { ka: 0, kd: 0, ks: 0.6, shininess: 32 } });
+    var curvedS = centerValue(readViewport("A"));
+    check("곡면 정반사: 법선 방향에서 보고 비출 때 중심 S = ks = 0.6", closeTo(curvedS, [0.6, 0.6, 0.6], TOLERANCE),
+        "중앙 S " + format(curvedS));
+
+    scene({ light: [0, -2, 0], debugTerm: 3, terms: specularOnly, material: { ka: 0, kd: 1, ks: 1, shininess: 8 } });
+    var backSpecular = maskStats(readViewport("A"), planeMask);
+    scene({ light: [0, -2, 0], debugTerm: 2, terms: noAmbientNoSpecular, material: { ka: 0, kd: 1, ks: 1, shininess: 8 } });
+    var backDiffuse = maskStats(readViewport("A"), planeMask);
+    check("광원이 원단 뒤(N·L ≤ 0) → S = 0, D = 0",
+        Math.max.apply(null, backSpecular.max) === 0 && Math.max.apply(null, backDiffuse.max) === 0,
+        "S 최대 " + backSpecular.max.join(",") + ", D 최대 " + backDiffuse.max.join(","));
+
+    scene({ light: [0, 2, 0], color: [1, 0, 0], debugTerm: 3, terms: specularOnly, material: { ka: 0, kd: 0, ks: 1, shininess: 8 } });
+    var redSpecular = maskStats(readViewport("A"), planeMask);
+    check("빨간 광원 → 정반사도 빨강만 (G·B = 0)", redSpecular.max[0] > 100 && redSpecular.max[1] === 0 && redSpecular.max[2] === 0,
+        "최대 RGB " + redSpecular.max.join(","));
+
+    var peakX = {};
+    [-1, 1].forEach(function (lightX) {
+        scene({ light: [lightX, 2, 0], debugTerm: 3, terms: specularOnly, material: { ka: 0, kd: 0, ks: 1, shininess: 32 } });
+        peakX[lightX] = maskStats(readViewport("A"), planeMask).argmax.x;
+    });
+    check("광원 X −1 → +1 이동 → 하이라이트도 화면 오른쪽으로 이동", peakX[1] > peakX[-1] + 20,
+        "하이라이트 x: " + peakX[-1] + " → " + peakX[1]);
+
+    // ---------------- 결합식 C = T ⊙ (A + D) + S ----------------
+    var mixedMaterial = { ka: 0.2, kd: 0.7, ks: 0, shininess: 32 };
+    scene({ light: [0, 2, 0], debugTerm: 0, material: mixedMaterial });
+    var whiteC = centerValue(readViewport("A"));
+    check("흰 텍스처: C = 1 × (0.2 + 0.7) = 0.900", closeTo(whiteC, [0.9, 0.9, 0.9], TOLERANCE), "중앙 C " + format(whiteC));
+
+    scene({ light: [0, 2, 0], debugTerm: 4, texture: "check", repeat: 2, material: mixedMaterial });
+    var texel = centerValue(readViewport("A"));
+    scene({ light: [0, 2, 0], debugTerm: 0, texture: "check", repeat: 2, material: mixedMaterial });
+    var checkC = centerValue(readViewport("A"));
+    check("체크 텍스처: C = T × 0.9", closeTo(checkC, texel.map(function (t) { return t * 0.9; }), TOLERANCE),
+        "T " + format(texel) + ", C " + format(checkC));
+    scene({ light: [0, 2, 0], debugTerm: 0, texture: "check", repeat: 2, material: mixedMaterial,
+            terms: { ambient: true, diffuse: false, specular: true } });
+    var noDiffuseC = centerValue(readViewport("A"));
+    check("F6 확산 항 끄기: C = T × 0.2", closeTo(noDiffuseC, texel.map(function (t) { return t * 0.2; }), TOLERANCE),
+        "C " + format(noDiffuseC));
+
+    var specularMaterial = { ka: 0, kd: 0, ks: 0.5, shininess: 8 };
+    scene({ light: [0, 2, 0], debugTerm: 3, material: specularMaterial });
+    var specularImage = readViewport("A");
+    scene({ light: [0, 2, 0], debugTerm: 0, material: specularMaterial });
+    var finalImage = readViewport("A");
+    var marker = projectToViewport("A", [0, 2, 0]);
+    var worst = 0;
+    for (var y = 0; y < finalImage.height; y++) {
+        for (var x = 0; x < finalImage.width; x++) {
+            if (!planeMask.cells[y * finalImage.width + x]) { continue; }
+            if (Math.abs(x - marker.x) < 10 && Math.abs(y - marker.y) < 10) { continue; }   // 광원 표시 점은 최종색에만 그려짐
+            var a = pixelAt(finalImage, x, y), b = pixelAt(specularImage, x, y);
+            worst = Math.max(worst, Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1]), Math.abs(a[2] - b[2]));
+        }
+    }
+    check("A = D = 0이면 최종색 C = S (원단 전체)", worst <= 1, "최대 차이 " + worst + "/255");
+
+    // ---------------- 범프 매핑 (교안 10장) ----------------
+    // 기대값: 높이 맵 d(t) = 0.5 + 0.5·sin(2π·8·tx)·sin(2π·8·ty)의 해석적 기울기로 교란 법선을 계산한다.
+    // GPU는 8비트 텍스처의 중앙 차분을 쓰므로 둘이 맞으면 높이 맵·UV 행렬·접선 계산이 모두 맞는 것이다.
+    function expectedBumpD(shape, uv, rotationDeg, height, light) {
+        var f = 2 * Math.PI * 8, a = rotationDeg * Math.PI / 180;
+        var cu = uv[0] - 0.5, cv = uv[1] - 0.5;
+        var t = [Math.cos(a) * cu - Math.sin(a) * cv + 0.5, Math.sin(a) * cu + Math.cos(a) * cv + 0.5];
+        var gt = [0.5 * f * Math.cos(f * t[0]) * Math.sin(f * t[1]), 0.5 * f * Math.sin(f * t[0]) * Math.cos(f * t[1])];
+        // gradUV = Mᵀ∇t,  M = R(a) (반복 1, 종횡비 1)
+        var g = [Math.cos(a) * gt[0] + Math.sin(a) * gt[1], -Math.sin(a) * gt[0] + Math.cos(a) * gt[1]];
+        var x = 2 * uv[0] - 1, y = 2 * uv[1] - 1;
+        var slope = shape === "curved" ? 0.15 * 1.5 * Math.PI * Math.cos(1.5 * Math.PI * x) : 0;
+        var h = shape === "curved" ? 0.15 * Math.sin(1.5 * Math.PI * x) : 0;
+        var len = Math.sqrt(1 + slope * slope);
+        var N = [-slope / len, 1 / len, 0];          // 월드 (모델 (−s, 0, 1)/len → (x, z, −y))
+        var T = [1 / len, slope / len, 0];           // 월드 u 방향
+        var B = [0, 0, -1];                          // 월드 v 방향 (모델 +y)
+        var n = [0, 1, 2].map(function (i) { return N[i] - height * 0.5 * (g[0] * T[i] + g[1] * B[i]); });
+        var nl = Math.hypot(n[0], n[1], n[2]);
+        var P = [x, h, -y];
+        var L = [light[0] - P[0], light[1] - P[1], light[2] - P[2]];
+        var ll = Math.hypot(L[0], L[1], L[2]);
+        return { d: Math.max(0, (n[0] * L[0] + n[1] * L[1] + n[2] * L[2]) / (nl * ll)), point: P,
+                 flat: Math.max(0, (N[0] * L[0] + N[1] * L[1] + N[2] * L[2]) / ll) };
+    }
+    function measureBumpD(shape, uv, rotationDeg, height, light) {
+        var expected = expectedBumpD(shape, uv, rotationDeg, height, light);
+        W.FL.setState({ shape: shape, camera: W.createDefaultCamera(), showVectors: false, debugTerm: 2, bumpHeight: height,
+                        terms: noAmbientNoSpecular, texture: { kind: "white", repeat: 1, rotation: rotationDeg },
+                        views: { A: { light: { position: light, color: [1, 1, 1], intensity: 1 }, material: diffuseOnly },
+                                 B: { light: { position: light, color: [1, 1, 1], intensity: 1 }, material: diffuseOnly } } });
+        var pixel = projectToViewport("A", expected.point);
+        var value = pixelAt(readViewport("A"), Math.floor(pixel.x), Math.floor(pixel.y))[0] / 255;
+        return { expected: expected, value: value };
+    }
+    var bumpPoint = [0.5, 0.5 + 1 / 32];             // 높이 맵 기울기가 최대인 점
+    var bumpLight = [1.5, 1.5, -0.0625];
+    // 곡면 중심 부근은 법선이 −x로 기울어 있으므로 광원도 그쪽에 둔다(값이 0으로 잘리지 않게).
+    // 범프 유무의 기대값 차이가 허용오차의 2배(0.06)를 넘어야 이 검사가 범프를 구분한다.
+    [["plane", 0, bumpLight], ["plane", 90, bumpLight], ["curved", 0, [-0.6, 1.6, -0.0625]]].forEach(function (item) {
+        var m = measureBumpD(item[0], bumpPoint, item[1], 0.02, item[2]);
+        check("범프 매핑: " + (item[0] === "plane" ? "평면" : "곡면") + ", 회전 " + item[1] + "° → 교란 법선의 확산 값",
+            Math.abs(m.value - m.expected.d) <= 0.03 && Math.abs(m.expected.d - m.expected.flat) > 0.06 && m.expected.d > 0.05,
+            "기대 " + m.expected.d.toFixed(3) + " (범프 없으면 " + m.expected.flat.toFixed(3) + "), 측정 " + m.value.toFixed(3));
+    });
+    var bumpOff = measureBumpD("plane", bumpPoint, 0, 0, bumpLight);
+    check("범프 높이 0 → 교란 없음", Math.abs(bumpOff.value - bumpOff.expected.flat) <= 0.02,
+        "기대 " + bumpOff.expected.flat.toFixed(3) + ", 측정 " + bumpOff.value.toFixed(3));
+    W.FL.setState({ bumpHeight: 0, debugTerm: 0 });
+
+    check("검사 전체 동안 페이지 오류 0개", pageErrors.length === 0, pageErrors.join(" | "));
+    finishRun("stage2Done");
+}
+
+run().catch(function (error) {
+    record("FAIL", "검사 중 예외", String(error && error.stack || error));
+    document.getElementById("summary").textContent = "검사 중 예외로 중단";
+    window.stage2Done = true;
+});
+</script>
+</body>
+</html>
